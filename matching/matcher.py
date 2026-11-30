@@ -10,12 +10,22 @@ import pandas as pd
 
 
 def make_fallback_gid(seed: str) -> str:
+    """
+    Генерирует детерминированный резервный Global ID формата GID-xxxxxxxx (8 hex-символов)
+    на основе MD5-хэша от переданной строки (например, fo1_deal_id).
+    Нужен для случаев, когда в главной системе FO1 отсутствует валидный global_id
+    и его не удалось восстановить по другим системам.
+    """
     digest = hashlib.md5(seed.encode("utf-8")).hexdigest()[:8]
     return f"GID-{digest}"
 
 
 def extract_f2_from_bo_id(bo_id) -> str | None:
-    """Извлекает резервный f2_xxxxxxxx из локального ID вида b1_f2_<fo2_id>_0001."""
+    """
+    Извлекает идентификатор сделки FO2 (формата f2_xxxxxxxx) из составного локального ID
+    бэк-офиса вида 'b1_f2_317d13c1_0001'.
+    Используется как резервный ключ связи, если в колонке fo2_deal_id пусто или стоит заглушка.
+    """
     if not bo_id:
         return None
     m = re.search(r"(f2_[0-9a-f]{8})", str(bo_id).strip().lower())
@@ -23,7 +33,11 @@ def extract_f2_from_bo_id(bo_id) -> str | None:
 
 
 def recover_f2_no_underscore(raw_fo2) -> str | None:
-    """Восстанавливает f20d3fea626 -> f2_0d3fea626 (заглушки f2_missing_... отбрасывает)."""
+    """
+    Восстанавливает ID сделки FO2, в котором при выгрузке потерялось нижнее подчеркивание
+    (например, 'f20d3fea626' -> 'f2_0d3fea626').
+    Искусственные заглушки вида 'f2_missing_...' игнорирует и возвращает None.
+    """
     if not raw_fo2:
         return None
     s = str(raw_fo2).strip().lower()
@@ -31,10 +45,13 @@ def recover_f2_no_underscore(raw_fo2) -> str | None:
         return None
     m = re.fullmatch(r"f2([0-9a-f]{8})", s)
     return f"f2_{m.group(1)}" if m else None
-
-
 def recover_7digit_gid(raw_gid) -> str | None:
-    """Если в raw_gid ровно 7 hex-символов (потерян ведущий 0), возвращает кандидат GID-0xxxxxxx."""
+    """
+    Формирует кандидата формата GID-0xxxxxxx для 7-значных hex-идентификаторов,
+    у которых при открытии в Excel был отброшен ведущий ноль (например, '7799928' -> 'GID-07799928').
+    По спецификации loader.py такой ID считается нераспознанным, поэтому проверяется
+    только на этапе матчинга при наличии точного совпадения в FO1.
+    """
     if not raw_gid:
         return None
     s = re.sub(r"^(?:gid[-:])", "", str(raw_gid).strip(), flags=re.IGNORECASE).lower()
@@ -44,20 +61,36 @@ def recover_7digit_gid(raw_gid) -> str | None:
 
 
 def clean_text(val) -> str | None:
+    """
+    Приводит текстовое поле (название контрагента) к нижнему регистру,
+    удаляет крайние пробелы и схлопывает повторяющиеся пробелы внутри строки.
+    """
     if val is None or (isinstance(val, float) and np.isnan(val)) or str(val).strip() == "":
         return None
     return re.sub(r"\s+", " ", str(val).strip().lower())
 
 
 def parse_decimal_text(val) -> float:
+    """
+    Преобразует строковое представление суммы из SQLite (которое loader.py сохраняет
+    как текст из Decimal) в число с плавающей точкой float для агрегации и сверки.
+    """
     if val is None or (isinstance(val, float) and np.isnan(val)) or str(val).strip() == "":
         return np.nan
     try:
         return float(str(val).strip())
     except ValueError:
         return np.nan
+
+
 def load_from_db(db_path: str) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Читает records + source_rows из SQLite (созданной loader.py) и раскладывает по 6 выгрузкам."""
+    """
+    Загружает предварительно нормализованные данные из SQLite-базы, сформированной модулем loader.py.
+    Объединяет таблицу очищенных полей (records) с таблицей исходных строк (source_rows),
+    извлекая из raw_json дополнительные атрибуты (тип сделки, контрагента, ISIN, портфели, потоки),
+    а также исходные ID для работы алгоритмов резервного восстановления ключей.
+    Возвращает 6 DataFrame по каждой из систем: FO1, FO2, BO1, BO1_portfolio, BO2, BO2_cashflows.
+    """
     con = sqlite3.connect(db_path)
     df = pd.read_sql_query(
         """
@@ -93,13 +126,19 @@ def load_from_db(db_path: str) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame
     bo2 = df[df["source_file"] == "BO2"].copy()
     bo2_cf = df[df["source_file"] == "BO2_cashflows"].copy()
     return fo1, fo2, bo1, bo1_port, bo2, bo2_cf
-
-
 def run_matching(db_path: str = "global_id.db") -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict]:
+    """
+    Основной конвейер межинтеграционного сопоставления сделок поверх базы loader.py:
+    1. Сворачивает дочерние таблицы портфелей (BO1_portfolio) и денежных потоков (BO2_cashflows).
+    2. Определяет эталонный global_id для всех сделок мастер-системы FO1.
+    3. Каскадно привязывает записи FO2, BO1 и BO2 к FO1 (от прямых ключей до связки ИНН+дата+сумма).
+    4. Агрегирует составные ноги (BUY/SELL) по каждому global_id и сверяет суммы, валюты и полноту данных.
+    5. Возвращает кортеж: (витрина master, таблица аномалий anomalies_df, таблица связей links_df, метрики).
+    """
     start_time = time.time()
     fo1, fo2, bo1, bo1_port, bo2, bo2_cf = load_from_db(db_path)
 
-    # Резервные ключи из сырых значений
+    # Подготовка резервных ключей из исходных строковых значений
     fo1["fo1_id_clean"] = fo1["local_id"].str.strip().str.lower()
     fo1["fo2_ref_backup"] = fo1["raw_fo2_ref_id"].apply(recover_f2_no_underscore)
 
@@ -110,7 +149,7 @@ def run_matching(db_path: str = "global_id.db") -> tuple[pd.DataFrame, pd.DataFr
         bo_df["fo2_id_from_local"] = bo_df["local_id"].apply(extract_f2_from_bo_id)
         bo_df["fo2_id_backup"] = bo_df["raw_fo2_deal_id"].apply(recover_f2_no_underscore)
 
-    # 1. Агрегация портфелей и денежных потоков
+    # 1. Агрегация дочерних таблиц (1 сделка -> 1 строка, чтобы избежать дублирования при merge)
     port_agg = bo1_port.groupby("local_id", as_index=False).agg(
         portfolios=("portfolio_code", lambda x: ", ".join(sorted(set(x.dropna())))),
         portfolio_rows_count=("portfolio_code", "count"),
@@ -124,7 +163,7 @@ def run_matching(db_path: str = "global_id.db") -> tuple[pd.DataFrame, pd.DataFr
     )
     bo2 = bo2.merge(cf_agg, on="local_id", how="left")
 
-    # 2. Определение эталонного global_id для FO1
+    # 2. Определение эталонного global_id для главной системы FO1
     donor_gid_by_f1 = (
         fo2.dropna(subset=["fo1_id_clean", "global_id_norm"])
         .drop_duplicates("fo1_id_clean")
@@ -133,6 +172,7 @@ def run_matching(db_path: str = "global_id.db") -> tuple[pd.DataFrame, pd.DataFr
     )
 
     def resolve_fo1_gid(row):
+        """Определяет итоговый global_id для строки FO1: штатный -> из FO2 -> сгенерированный."""
         if pd.notna(row["global_id_norm"]):
             return row["global_id_norm"], "native_gid"
         if pd.notna(row["fo1_id_clean"]) and row["fo1_id_clean"] in donor_gid_by_f1:
@@ -141,14 +181,14 @@ def run_matching(db_path: str = "global_id.db") -> tuple[pd.DataFrame, pd.DataFr
         return make_fallback_gid(seed), "generated_gid"
 
     fo1["resolved_gid"], fo1["link_method"] = zip(*fo1.apply(resolve_fo1_gid, axis=1))
-
+    # Индексные словари по FO1 для быстрого поиска O(1)
     f1_by_id = dict(zip(fo1["fo1_id_clean"].dropna(), fo1["resolved_gid"]))
     f1_by_f2ref = dict(zip(fo1["fo2_id"].dropna(), fo1["resolved_gid"]))
     f1_by_f2ref_backup = dict(zip(fo1["fo2_ref_backup"].dropna(), fo1["resolved_gid"]))
     f1_by_dealno = dict(zip(fo1["deal_no_norm"].dropna(), fo1["resolved_gid"]))
     valid_gids = set(fo1["resolved_gid"].dropna())
 
-    # Словарь (ИНН, дата, сумма) -> множество уникальных GID в FO1
+    # Индекс по бизнес-ключу (ИНН, дата сделки, сумма) с хранением множества всех найденных GID
     f1_gids_by_biz_key: dict[tuple, set[str]] = defaultdict(set)
     for _, r in fo1.iterrows():
         if pd.notna(r["counterparty_inn"]) and pd.notna(r["trade_date"]) and pd.notna(r["amount_num"]):
@@ -156,6 +196,12 @@ def run_matching(db_path: str = "global_id.db") -> tuple[pd.DataFrame, pd.DataFr
             f1_gids_by_biz_key[key].add(r["resolved_gid"])
 
     def _lookup_biz_key(row) -> tuple[str | None, bool]:
+        """
+        Запасной поиск сделки в FO1 по тройке (ИНН контрагента, дата сделки, сумма).
+        Возвращает кортеж (найденный_gid, флаг_неоднозначности):
+        - если найден ровно 1 уникальный global_id — возвращаем его;
+        - если найдено >= 2 разных сделок — связь не ставим и помечаем неоднозначность для аномалий.
+        """
         if pd.notna(row["counterparty_inn"]) and pd.notna(row["trade_date"]) and pd.notna(row["amount_num"]):
             key = (row["counterparty_inn"], row["trade_date"], round(float(row["amount_num"]), 2))
             gids = f1_gids_by_biz_key.get(key, set())
@@ -165,8 +211,9 @@ def run_matching(db_path: str = "global_id.db") -> tuple[pd.DataFrame, pd.DataFr
                 return None, True
         return None, False
 
-    # 3. Привязка FO2 к FO1
+    # 3. Каскадная привязка записей FO2 к FO1
     def resolve_fo2_gid(row):
+        """Ищет пару для записи FO2 в FO1 по приоритету ключей от прямого ID до бизнес-ключа."""
         if pd.notna(row["fo1_id_clean"]) and row["fo1_id_clean"] in f1_by_id:
             return f1_by_id[row["fo1_id_clean"]], "fo1_deal_id", False
         if pd.notna(row["global_id_norm"]) and row["global_id_norm"] in valid_gids:
@@ -194,8 +241,9 @@ def run_matching(db_path: str = "global_id.db") -> tuple[pd.DataFrame, pd.DataFr
         .to_dict()
     )
 
-    # 4. Привязка BO1 и BO2
+    # 4. Каскадная привязка записей бэк-офиса (BO1 и BO2) через FO2 или напрямую к FO1
     def resolve_bo_gid(row):
+        """Ищет пару для записи бэк-офиса (BO1/BO2) через связку с FO2 или напрямую по ключам FO1."""
         if pd.notna(row["fo2_id"]) and row["fo2_id"] in f2_to_gid:
             return f2_to_gid[row["fo2_id"]], "fo2_deal_id", False
         if pd.notna(row["fo2_id_from_local"]) and row["fo2_id_from_local"] in f2_to_gid:
@@ -224,7 +272,7 @@ def run_matching(db_path: str = "global_id.db") -> tuple[pd.DataFrame, pd.DataFr
         bo_df["resolved_gid"], bo_df["link_method"], bo_df["biz_key_ambiguous"] = zip(
             *bo_df.apply(resolve_bo_gid, axis=1)
         )
-    # 5. Агрегация систем по resolved_gid
+    # 5. Схлопывание составных сделок (BUY/SELL ног) по resolved_gid для сверки 1-к-1 с FO1
     fo2_agg = fo2.dropna(subset=["resolved_gid"]).groupby("resolved_gid", as_index=False).agg(
         fo2_deal_ids=("local_id", lambda x: ", ".join(sorted(set(x.dropna())))),
         fo2_legs_count=("local_id", "count"),
@@ -250,7 +298,7 @@ def run_matching(db_path: str = "global_id.db") -> tuple[pd.DataFrame, pd.DataFr
         bo2_isin=("isin", lambda x: ", ".join(sorted(set(x.dropna())))),
     )
 
-    # 6. Сборка витрины master
+    # 6. Сборка итоговой витрины master на базе записей FO1
     master = fo1[
         [
             "resolved_gid", "local_id", "deal_no_norm", "deal_type",
@@ -269,8 +317,15 @@ def run_matching(db_path: str = "global_id.db") -> tuple[pd.DataFrame, pd.DataFr
     master = master.merge(fo2_agg, left_on="global_id", right_on="resolved_gid", how="left").drop(columns=["resolved_gid"])
     master = master.merge(bo1_agg, left_on="global_id", right_on="resolved_gid", how="left").drop(columns=["resolved_gid"])
     master = master.merge(bo2_agg, left_on="global_id", right_on="resolved_gid", how="left").drop(columns=["resolved_gid"])
-
     def evaluate_row(row):
+        """
+        Бизнес-валидатор строки витрины master. Проверяет:
+        - наличие пары в FO2 и ровно в одной из бэк-офисных систем (BO1 или BO2);
+        - заполненность обязательных атрибутов в FO1 (сумма, валюта, дата сделки);
+        - совпадение числа составных частей (ног) между FO2 и бэк-офисом;
+        - совпадение валюты и итоговой суммы (с допуском 1.0 на округление копеек).
+        Возвращает статус ('MATCHED_1_TO_1' / 'ANOMALY') и текстовый перечень причин.
+        """
         reasons = []
         has_fo2 = pd.notna(row["fo2_deal_ids"])
         has_bo1 = pd.notna(row["bo1_deal_ids"])
@@ -313,8 +368,9 @@ def run_matching(db_path: str = "global_id.db") -> tuple[pd.DataFrame, pd.DataFr
 
     master["match_status"], master["anomaly_reason"] = zip(*master.apply(evaluate_row, axis=1))
 
-    # 7. Сбор всех аномалий
+    # 7. Формирование реестра аномалий (сматченные с расхождениями + несвязанные записи)
     def _missing_fields_note(row) -> str:
+        """Формирует пояснение о незаполненных ключевых полях для несвязанных («висячих») записей."""
         checks = {
             "global_id": row["global_id_norm"],
             "deal_no": row["deal_no_norm"],
@@ -359,7 +415,7 @@ def run_matching(db_path: str = "global_id.db") -> tuple[pd.DataFrame, pd.DataFr
 
     anomalies_df = pd.DataFrame(anomalies_list)
 
-    # 8. Таблица связей со строгими колонками для save_control_matches.py
+    # 8. Формирование таблицы связей links_df для save_control_matches.py и ручной перепривязки
     links_records = []
     for sys_name, df_sys in [("FO1", fo1), ("FO2", fo2), ("BO1", bo1), ("BO2", bo2)]:
         for _, r in df_sys.iterrows():
